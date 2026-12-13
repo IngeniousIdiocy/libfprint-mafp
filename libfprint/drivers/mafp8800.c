@@ -36,6 +36,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <linux/spi/spidev.h>
@@ -53,8 +54,27 @@
 #define MAFP_SPI_SPEED 4000000
 #define MAFP_RAW_READ_SZ 20480         /* 0x5000 */
 
-/* Chip ID */
+/* Chip IDs */
 #define MAFP_CHIPID_FP36 0x24
+#define MAFP_CHIPID_FP88 0x58
+
+/* FP88 geometry: 88x88 12-bit packed (132 bytes/row, 140-byte SPI line xfer) */
+#define FP88_ROWS 88
+#define FP88_COLS 88
+#define FP88_PIXELS (FP88_ROWS * FP88_COLS)             /* 7744 */
+#define FP88_FRAME_BYTES (FP88_PIXELS * 2)              /* 15488 */
+#define FP88_ROW_PACKED 132                             /* 88 * 12 / 8 */
+#define FP88_LINE_XFER 140                              /* 8 hdr + 132 data */
+#define FP88_DETECT_PX_THRESH 65
+#define FP88_DETECT_MIN_PX 1100
+#define FP88_STABLE_SIGNED_LIMIT 75000
+#define FP88_ENROLL_STAGES 16
+#define FP88_HAMMING_THRESH 44
+#define FP88_HAMMING_RATIO 210
+#define FP88_MAX_MATCHES 18
+#define FP88_CALIB_PATH "/var/lib/fprint/mafp_calibration_fp88"
+#define FP88_CALIB_HDR_SZ (4 + FP88_COLS + 4)
+#define FP88_CALIB_SZ (FP88_CALIB_HDR_SZ + FP88_FRAME_BYTES)
 
 /* Detection thresholds */
 #define MAFP_DETECT_PX_THRESH 320      /* 0x140: per-pixel delta for "changed" */
@@ -114,6 +134,12 @@ struct _FpiDeviceMafp8800
   FpDevice parent;
 
   int      spi_fd;
+  gboolean is_fp88;
+
+  /* FP88 calibration parameters */
+  guint8   fp88_col_dac[FP88_COLS];
+  guint8   fp88_reg14;
+  gboolean fp88_calibrated;
 
   /* calibration data (loaded from file or computed) */
   guint8 calib[MAFP_CALIB_SZ];
@@ -144,6 +170,7 @@ struct _FpiDeviceMafp8800
   int     enroll_stage;         /* enroll: current stage (0-7) */
   int     tpl_count;            /* enroll: samples captured so far */
   int     stable_tries;         /* stability loop counter */
+  int     verify_retries;       /* silent multi-frame retries within one touch */
 
   /* verify/identify: extracted probe template */
   guint8 probe_tpl[MAFP_TPL_SAMPLE_SZ];
@@ -364,8 +391,70 @@ mafp_save_calib (FpiDeviceMafp8800 *self)
  * an image read completes and the frame has been unpacked into self->cur_frame.
  */
 static gboolean
+mafp_fp88_evaluate_detect (FpiDeviceMafp8800 *self)
+{
+  const guint16 *bg = (const guint16 *) self->bg_frame;
+  const guint16 *cur = (const guint16 *) self->cur_frame;
+  int changed = 0;
+
+  for (int row = 4; row < FP88_ROWS - 4; row++)
+    for (int col = 4; col < FP88_COLS - 4; col++)
+      {
+        int idx = row * FP88_COLS + col;
+        if ((gint32) cur[idx] - (gint32) bg[idx] > FP88_DETECT_PX_THRESH)
+          changed++;
+      }
+
+  gboolean detected = changed > FP88_DETECT_MIN_PX;
+  gint32 pct = changed * 100 / ((FP88_ROWS - 8) * (FP88_COLS - 8));
+
+  if (!detected)
+    {
+      self->detect_flag = FALSE;
+      return FALSE;
+    }
+
+  if (!self->detect_flag)
+    {
+      memset (self->detect_ref, 0, MAFP_FRAME_BYTES);
+      self->gray_value = 0;
+    }
+
+  if (self->gray_value < pct)
+    {
+      memcpy (self->detect_ref, self->cur_frame, FP88_FRAME_BYTES);
+      self->gray_value = pct;
+    }
+
+  self->detect_flag = TRUE;
+  return TRUE;
+}
+
+static gboolean
+mafp_fp88_finger_is_stable (FpiDeviceMafp8800 *self)
+{
+  const guint16 *cur = (const guint16 *) self->cur_frame;
+  const guint16 *stab = (const guint16 *) self->stab_frame;
+  long signed_sum = 0;
+  long sad = 0;
+
+  for (int i = 0; i < FP88_PIXELS; i++)
+    {
+      gint32 d = (gint32) cur[i] - (gint32) stab[i];
+      signed_sum += d;
+      sad += d < 0 ? -d : d;
+    }
+  if (signed_sum < 0)
+    signed_sum = -signed_sum;
+  return signed_sum <= FP88_STABLE_SIGNED_LIMIT && sad <= (long) FP88_PIXELS * 70;
+}
+
+static gboolean
 mafp_evaluate_detect (FpiDeviceMafp8800 *self)
 {
+  if (self->is_fp88)
+    return mafp_fp88_evaluate_detect (self);
+
   int changed = 0;
 
   for (int row = 0; row < MAFP_ROWS; row++)
@@ -406,6 +495,9 @@ mafp_evaluate_detect (FpiDeviceMafp8800 *self)
 static gboolean
 mafp_fp36_finger_is_stable (FpiDeviceMafp8800 *self)
 {
+  if (self->is_fp88)
+    return mafp_fp88_finger_is_stable (self);
+
   long sad = 0;
 
   for (int row = 0; row < MAFP_ROWS; row++)
@@ -565,6 +657,13 @@ mafp_reset_ssm_handler (FpiSsm *ssm, FpDevice *dev)
     case MAFP_RESET_CHECK_ID:
       if (self->reg_response[0] == MAFP_CHIPID_FP36)
         {
+          self->is_fp88 = FALSE;
+          fpi_ssm_mark_completed (ssm);
+          return;
+        }
+      if (self->reg_response[0] == MAFP_CHIPID_FP88)
+        {
+          self->is_fp88 = TRUE;
           fpi_ssm_mark_completed (ssm);
           return;
         }
@@ -574,9 +673,10 @@ mafp_reset_ssm_handler (FpiSsm *ssm, FpDevice *dev)
           fpi_ssm_mark_failed (ssm,
                                fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
                                                          "chip not responding to reset "
-                                                         "(last id=0x%02x, expected 0x%02x)",
+                                                         "(last id=0x%02x, expected 0x%02x or 0x%02x)",
                                                          self->reg_response[0],
-                                                         MAFP_CHIPID_FP36));
+                                                         MAFP_CHIPID_FP36,
+                                                         MAFP_CHIPID_FP88));
           return;
         }
 
@@ -637,9 +737,365 @@ mafp_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
     }
 }
 
+/* FP88 (ECS088, chip ID 0x58) synchronous SPI helpers run in a GTask worker */
+
+static int
+fp88_spi_xfer (int fd, guint8 *buf, gsize len)
+{
+  guint8 rx_stack[256];
+  guint8 *rx = len <= sizeof (rx_stack) ? rx_stack : g_malloc0 (len);
+  struct spi_ioc_transfer tr;
+
+  memset (&tr, 0, sizeof (tr));
+  tr.tx_buf = (guint64) (guintptr) buf;
+  tr.rx_buf = (guint64) (guintptr) rx;
+  tr.len = (guint32) len;
+  tr.speed_hz = MAFP_SPI_SPEED;
+  tr.bits_per_word = 8;
+
+  int ret = ioctl (fd, SPI_IOC_MESSAGE (1), &tr);
+  if (ret >= 0)
+    memcpy (buf, rx, len);
+  if (rx != rx_stack)
+    g_free (rx);
+  return ret;
+}
+
+static guint8
+fp88_set_reg (int fd, guint8 reg, guint8 val)
+{
+  guint8 buf[4] = { reg, val, 0x00, 0x00 };
+
+  fp88_spi_xfer (fd, buf, 4);
+  return buf[2];
+}
+
+static gboolean
+fp88_hw_reset (int fd)
+{
+  guint8 buf[4] = { 0x8C, 0xFF, 0xFF, 0xFF };
+
+  if (fp88_spi_xfer (fd, buf, 4) < 0)
+    return FALSE;
+  g_usleep (5000);
+
+  for (int i = 0; i < 30; i++)
+    {
+      guint8 poll_buf[4] = { 0x00, 0xFF, 0xFF, 0xFF };
+      if (fp88_spi_xfer (fd, poll_buf, 4) < 0)
+        return FALSE;
+      if ((poll_buf[2] & 0xFB) == 0x41)
+        return TRUE;
+      g_usleep (1000);
+    }
+  return FALSE;
+}
+
+static void
+fp88_write_col_dac (int fd, const guint8 col_dac[FP88_COLS])
+{
+  guint8 buf[90];
+
+  buf[0] = 0x78;
+  memcpy (buf + 1, col_dac, FP88_COLS);
+  buf[89] = 0xFF;
+  fp88_spi_xfer (fd, buf, sizeof (buf));
+}
+
+static void
+fp88_read_line (int fd, guint16 out[FP88_COLS])
+{
+  guint8 buf[FP88_LINE_XFER];
+
+  memset (buf, 0, sizeof (buf));
+  buf[0] = 0x70;
+  fp88_spi_xfer (fd, buf, sizeof (buf));
+
+  const guint8 *p = buf + 8;
+  for (int i = 0; i < FP88_COLS; i += 2, p += 3)
+    {
+      out[i]     = ((guint16) p[0] << 4) | (p[2] >> 4);
+      out[i + 1] = ((guint16) p[1] << 4) | (p[2] & 0x0F);
+    }
+}
+
+static gboolean
+fp88_capture_frame_sync (FpiDeviceMafp8800 *self, guint8 *dest,
+                         GCancellable *cancellable, GError **error)
+{
+  int fd = self->spi_fd;
+  guint8 buf[FP88_LINE_XFER];
+  guint16 *out = (guint16 *) dest;
+
+  if (!fp88_hw_reset (fd))
+    {
+      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                   "FP88 reset failed during capture");
+      return FALSE;
+    }
+
+  fp88_set_reg (fd, 0x10, 0xF0);
+  fp88_write_col_dac (fd, self->fp88_col_dac);
+  fp88_set_reg (fd, 0x20, 0x10);
+  fp88_set_reg (fd, 0x28, 0x3F);
+  fp88_set_reg (fd, 0x18, 0x10);
+
+  fp88_set_reg (fd, 0x30, 0x01);
+  fp88_set_reg (fd, 0x38, 0x01);
+  fp88_set_reg (fd, 0x34, 0x59);
+  fp88_set_reg (fd, 0x50, 0x01);
+  fp88_set_reg (fd, 0x14, self->fp88_reg14);
+
+  /* Dummy line read */
+  memset (buf, 0, sizeof (buf));
+  buf[0] = 0x70;
+  if (fp88_spi_xfer (fd, buf, sizeof (buf)) < 0)
+    {
+      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
+                   "FP88 SPI dummy read failed: %s", g_strerror (errno));
+      return FALSE;
+    }
+
+  for (int r = 0; r < FP88_ROWS; r++)
+    {
+      if (g_cancellable_set_error_if_cancelled (cancellable, error))
+        return FALSE;
+
+      memset (buf, 0, sizeof (buf));
+      buf[0] = 0x70;
+      if (fp88_spi_xfer (fd, buf, sizeof (buf)) < 0)
+        {
+          g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
+                       "FP88 SPI line %d read failed: %s", r, g_strerror (errno));
+          return FALSE;
+        }
+
+      const guint8 *p = buf + 8;
+      guint16 *row_out = out + r * FP88_COLS;
+      for (int c = 0; c < FP88_COLS; c += 2, p += 3)
+        {
+          row_out[c]     = ((guint16) p[0] << 4) | (p[2] & 0x0F);
+          row_out[c + 1] = ((guint16) p[1] << 4) | (p[2] >> 4);
+        }
+    }
+
+  return TRUE;
+}
+
+static gboolean
+fp88_load_calib (FpiDeviceMafp8800 *self)
+{
+  FILE *f = fopen (FP88_CALIB_PATH, "rb");
+
+  if (!f)
+    return FALSE;
+  guint8 *buf = g_malloc (FP88_CALIB_SZ);
+  gsize n = fread (buf, 1, FP88_CALIB_SZ, f);
+  fclose (f);
+
+  gboolean ok = FALSE;
+  if (n == FP88_CALIB_SZ && buf[0] == MAFP_CHIPID_FP88)
+    {
+      guint8 crc = mafp_crc8 (buf + 4, FP88_CALIB_SZ - 4);
+      if (buf[3] == crc)
+        {
+          self->fp88_reg14 = buf[1];
+          memcpy (self->fp88_col_dac, buf + 4, FP88_COLS);
+          memcpy (self->bg_frame, buf + FP88_CALIB_HDR_SZ, FP88_FRAME_BYTES);
+          self->fp88_calibrated = TRUE;
+          ok = TRUE;
+        }
+    }
+  g_free (buf);
+  return ok;
+}
+
+static void
+fp88_save_calib (FpiDeviceMafp8800 *self)
+{
+  guint8 *buf = g_malloc0 (FP88_CALIB_SZ);
+
+  buf[0] = MAFP_CHIPID_FP88;
+  buf[1] = self->fp88_reg14;
+  memcpy (buf + 4, self->fp88_col_dac, FP88_COLS);
+  memcpy (buf + FP88_CALIB_HDR_SZ, self->bg_frame, FP88_FRAME_BYTES);
+  buf[3] = mafp_crc8 (buf + 4, FP88_CALIB_SZ - 4);
+
+  g_mkdir_with_parents ("/var/lib/fprint", 0755);
+  FILE *f = fopen (FP88_CALIB_PATH, "wb");
+  if (f)
+    {
+      fwrite (buf, 1, FP88_CALIB_SZ, f);
+      fsync (fileno (f));
+      fclose (f);
+      fp_dbg ("FP88 calibration saved to %s", FP88_CALIB_PATH);
+    }
+  g_free (buf);
+}
+
+static guint8
+fp88_cali_line_sync (int fd, guint8 line_no, int target)
+{
+  fp88_set_reg (fd, 0x30, line_no);
+  fp88_set_reg (fd, 0x38, 0x02);
+  fp88_set_reg (fd, 0x34, (guint8) (line_no + 1));
+  fp88_set_reg (fd, 0x50, line_no);
+  fp88_set_reg (fd, 0x14, 0xFF);
+
+  int lo = 0, hi = 255, mid = 128;
+  while (hi - lo > 1)
+    {
+      guint8 buf[FP88_LINE_XFER];
+      fp88_set_reg (fd, 0x14, (guint8) mid);
+      memset (buf, 0, sizeof (buf)); buf[0] = 0x70; fp88_spi_xfer (fd, buf, sizeof (buf));
+      memset (buf, 0, sizeof (buf)); buf[0] = 0x70; fp88_spi_xfer (fd, buf, sizeof (buf));
+
+      int min_px = 0x7FFFFFFF;
+      for (int off = 11; off < 137; off += 3)
+        {
+          int p0 = ((int) buf[off] << 4) | (buf[off + 2] & 0x0F);
+          int p1 = ((int) buf[off + 1] << 4) | (buf[off + 2] >> 4);
+          if (p0 < min_px) min_px = p0;
+          if (p1 < min_px) min_px = p1;
+        }
+      if (target > min_px)
+        hi = mid;
+      else
+        lo = mid;
+      mid = (lo + hi) / 2;
+    }
+  return (guint8) mid;
+}
+
+static void
+fp88_calib_thread_func (GTask *task, gpointer source_object,
+                        gpointer task_data, GCancellable *cancellable)
+{
+  FpiDeviceMafp8800 *self = FPI_DEVICE_MAFP8800 (source_object);
+  GError *error = NULL;
+  int fd = self->spi_fd;
+
+  if (self->fp88_calibrated || fp88_load_calib (self))
+    {
+      fp_dbg ("FP88: loaded cached calibration (reg14=0x%02x)", self->fp88_reg14);
+      g_task_return_boolean (task, TRUE);
+      return;
+    }
+
+  fp_dbg ("FP88: running live column + line calibration...");
+  memset (self->fp88_col_dac, 0xFF, FP88_COLS);
+  if (!fp88_hw_reset (fd))
+    {
+      g_task_return_error (task,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                     "FP88 reset failed during calibration"));
+      return;
+    }
+
+  fp88_set_reg (fd, 0x10, 0xF0);
+  fp88_set_reg (fd, 0x20, 0x14);
+  fp88_set_reg (fd, 0x28, 0x00);
+
+  guint8 tmp_dac[FP88_COLS];
+  guint16 line[FP88_COLS];
+  memset (tmp_dac, 0, sizeof (tmp_dac));
+  fp88_write_col_dac (fd, tmp_dac);
+  fp88_set_reg (fd, 0x50, 0x2C);
+  fp88_read_line (fd, line);
+
+  for (int v = 1; v < 256; v++)
+    {
+      if (g_cancellable_set_error_if_cancelled (cancellable, &error))
+        {
+          g_task_return_error (task, error);
+          return;
+        }
+      memset (tmp_dac, v, sizeof (tmp_dac));
+      fp88_write_col_dac (fd, tmp_dac);
+      fp88_set_reg (fd, 0x50, 0x2C);
+      fp88_read_line (fd, line);
+      for (int k = 0; k < FP88_COLS; k++)
+        {
+          int idx = FP88_COLS - 1 - k;
+          if (self->fp88_col_dac[idx] == 0xFF && line[k] > 0)
+            self->fp88_col_dac[idx] = (guint8) v;
+        }
+    }
+  fp88_set_reg (fd, 0x20, 0x10);
+
+  if (!fp88_hw_reset (fd))
+    {
+      g_task_return_error (task,
+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                     "FP88 reset failed after column calibration"));
+      return;
+    }
+
+  fp88_set_reg (fd, 0x10, 0xF0);
+  fp88_write_col_dac (fd, self->fp88_col_dac);
+  fp88_set_reg (fd, 0x20, 0x10);
+  fp88_set_reg (fd, 0x28, 0x3F);
+  fp88_set_reg (fd, 0x18, 0x10);
+
+  (void) fp88_cali_line_sync (fd, 1, 100);
+  (void) fp88_cali_line_sync (fd, 2, 100);
+  self->fp88_reg14 = fp88_cali_line_sync (fd, 3, 100);
+  fp_dbg ("FP88: calibrated reg14=0x%02x", self->fp88_reg14);
+
+  if (!fp88_capture_frame_sync (self, self->bg_frame, cancellable, &error))
+    {
+      g_task_return_error (task, error);
+      return;
+    }
+
+  self->fp88_calibrated = TRUE;
+  fp88_save_calib (self);
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+fp88_capture_thread_func (GTask *task, gpointer source_object,
+                          gpointer task_data, GCancellable *cancellable)
+{
+  FpiDeviceMafp8800 *self = FPI_DEVICE_MAFP8800 (source_object);
+  guint8 *dest = task_data;
+  GError *error = NULL;
+
+  if (!fp88_capture_frame_sync (self, dest, cancellable, &error))
+    {
+      g_task_return_error (task, error);
+      return;
+    }
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+fp88_task_ssm_cb (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+  FpiSsm *ssm = user_data;
+  GError *error = NULL;
+
+  if (!g_task_propagate_boolean (G_TASK (res), &error))
+    {
+      fpi_ssm_mark_failed (ssm, error);
+      return;
+    }
+  fpi_ssm_next_state (ssm);
+}
+
 static void
 mafp_start_capture (FpiDeviceMafp8800 *self, FpiSsm *parent, guint8 *dest)
 {
+  if (self->is_fp88)
+    {
+      g_autoptr(GTask) task = g_task_new (self,
+                                          fpi_device_get_cancellable (FP_DEVICE (self)),
+                                          fp88_task_ssm_cb, parent);
+      g_task_set_task_data (task, dest, NULL);
+      g_task_run_in_thread (task, fp88_capture_thread_func);
+      return;
+    }
+
   FpiSsm *chld = fpi_ssm_new (FP_DEVICE (self), mafp_capture_ssm_handler,
                               MAFP_CAPT_NSTATES);
 
@@ -919,9 +1375,63 @@ mafp_calib_ssm_handler (FpiSsm *ssm, FpDevice *dev)
 static void
 mafp_start_calibration (FpiDeviceMafp8800 *self, FpiSsm *parent)
 {
+  if (self->is_fp88)
+    {
+      g_autoptr(GTask) task = g_task_new (self,
+                                          fpi_device_get_cancellable (FP_DEVICE (self)),
+                                          fp88_task_ssm_cb, parent);
+      g_task_run_in_thread (task, fp88_calib_thread_func);
+      return;
+    }
+
   fpi_ssm_start_subsm (parent, fpi_ssm_new (FP_DEVICE (self),
                                             mafp_calib_ssm_handler,
                                             MAFP_CALIB_NSTATES));
+}
+
+static int
+mafp_cmp_i32 (const void *a, const void *b)
+{
+  gint32 va = *(const gint32 *) a;
+  gint32 vb = *(const gint32 *) b;
+  return (va > vb) - (va < vb);
+}
+
+/* Image enhancement for FP88: clean background subtraction + robust 1%-99%
+ * percentile normalization (avoids border artifacts from local box blurs) */
+static void
+mafp_fp88_enhance (FpiDeviceMafp8800 *self)
+{
+  guint16 *out = self->enhanced;
+  const guint16 *bg = (const guint16 *) self->bg_frame;
+  const guint16 *finger = (const guint16 *) self->cur_frame;
+  gint32 diff[FP88_PIXELS];
+  gint32 sorted[FP88_PIXELS];
+
+  for (int i = 0; i < FP88_PIXELS; i++)
+    {
+      gint32 d = (gint32) finger[i] - (gint32) bg[i];
+      diff[i] = d;
+      sorted[i] = d;
+    }
+
+  qsort (sorted, FP88_PIXELS, sizeof (gint32), mafp_cmp_i32);
+  gint32 p_lo = sorted[(FP88_PIXELS * 1) / 100];
+  gint32 p_hi = sorted[(FP88_PIXELS * 99) / 100];
+  gint32 range = p_hi - p_lo;
+
+  if (range <= 25)
+    {
+      memset (out, 0, FP88_PIXELS * sizeof (guint16));
+      return;
+    }
+
+  for (int i = 0; i < FP88_PIXELS; i++)
+    {
+      gint32 v = CLAMP (diff[i], p_lo, p_hi) - p_lo;
+      guint32 scaled = ((guint32) v * 0xFFFFu) / (guint32) range;
+      out[i] = (guint16) MIN (scaled, 0xFFFFu);
+    }
 }
 
 /* Image enhancement: background subtraction + normalization */
@@ -1008,6 +1518,7 @@ typedef struct
 {
   guint8  pr, pc, gr, gc;
   guint16 p_ori, g_ori;   /* keypoint orientations for angular consistency */
+  int     ham;            /* Hamming distance for best-match deduplication */
 } MafpCorr;
 
 /* Gaussian blur (separable, u16 fixed-point) */
@@ -1061,17 +1572,18 @@ mafp_gauss_blur (const guint16 *src, guint16 *dst, guint16 *tmp,
 /* DoG keypoint detection */
 
 static int
-mafp_detect_keypoints (gint16 **dog, MafpKeypoint *kps)
+mafp_detect_keypoints (gint16 **dog, int rows, int cols, MafpKeypoint *kps)
 {
-  int W = MAFP_ENHANCED_COLS;
+  int W = cols;
   int count = 0;
 
   /* Exclude keypoints near edges: the 17×17 descriptor grid needs
-   * ±16 pixels of margin. On a 36-wide image, that means col 5-30. */
-  int margin_r = 8, margin_c = 5;
+   * margin from the image borders. */
+  int margin_r = 8;
+  int margin_c = cols > 48 ? 8 : 5;
 
   for (int layer = 1; layer <= 2; layer++)
-    for (int r = margin_r; r < MAFP_ROWS - margin_r; r++)
+    for (int r = margin_r; r < rows - margin_r; r++)
       for (int c = margin_c; c < W - margin_c; c++)
         {
           gint16 val = dog[layer][r * W + c];
@@ -1123,9 +1635,9 @@ mafp_detect_keypoints (gint16 **dog, MafpKeypoint *kps)
 /* Orientation assignment */
 
 static void
-mafp_assign_orientations (guint16 **pyr, MafpKeypoint *kps, int count)
+mafp_assign_orientations (guint16 **pyr, int rows, int cols, MafpKeypoint *kps, int count)
 {
-  int W = MAFP_ENHANCED_COLS;
+  int W = cols;
 
   for (int ki = 0; ki < count; ki++)
     {
@@ -1138,7 +1650,7 @@ mafp_assign_orientations (guint16 **pyr, MafpKeypoint *kps, int count)
       for (int dr = -radius; dr <= radius; dr++)
         {
           int r = r0 + dr;
-          if (r < 1 || r >= MAFP_ROWS - 1)
+          if (r < 1 || r >= rows - 1)
             continue;
           for (int dc = -radius; dc <= radius; dc++)
             {
@@ -1322,9 +1834,9 @@ mafp_compute_descriptor (const gint32 *grad_mag, const guint16 *grad_ori,
 /* Feature extraction: enhanced image -> 2012-byte template */
 
 static int
-mafp_extract_features (const guint16 *enhanced, guint8 *tpl)
+mafp_extract_features (const guint16 *enhanced, int R, int C, guint8 *tpl)
 {
-  int R = MAFP_ROWS, C = MAFP_ENHANCED_COLS, N = MAFP_ENHANCED_PIXELS;
+  int N = R * C;
 
   /* Allocate pyramid and DoG on heap */
   guint16 *pyr[MAFP_PYR_LEVELS];
@@ -1351,10 +1863,10 @@ mafp_extract_features (const guint16 *enhanced, guint8 *tpl)
 
   /* Detect keypoints */
   MafpKeypoint kps[MAFP_MAX_KP_TOTAL];
-  int n_kps = mafp_detect_keypoints (dog, kps);
+  int n_kps = mafp_detect_keypoints (dog, R, C, kps);
 
   /* Assign orientations */
-  mafp_assign_orientations (pyr, kps, n_kps);
+  mafp_assign_orientations (pyr, R, C, kps, n_kps);
 
   /* Compute gradient magnitude and orientation from original image */
   gint32 *grad_mag = g_new0 (gint32, N);
@@ -1425,8 +1937,20 @@ mafp_hamming (const guint8 *a, const guint8 *b)
          + __builtin_popcountll (a64[1] ^ b64[1]);
 }
 
+static inline int
+mafp_enroll_stages (const FpiDeviceMafp8800 *self)
+{
+  return self->is_fp88 ? FP88_ENROLL_STAGES : MAFP_ENROLL_STAGES;
+}
+
+static inline gsize
+mafp_tpl_buf_sz (const FpiDeviceMafp8800 *self)
+{
+  return MAFP_TPL_HDR_SZ + (gsize) mafp_enroll_stages (self) * MAFP_TPL_SAMPLE_SZ;
+}
+
 static gboolean
-mafp_solve_similarity (const MafpCorr *c,
+mafp_solve_similarity (const MafpCorr *c, gboolean is_fp88,
                        gdouble *a, gdouble *b, gdouble *tx, gdouble *ty)
 {
   gdouble px1 = c[0].pc, py1 = c[0].pr;
@@ -1445,16 +1969,30 @@ mafp_solve_similarity (const MafpCorr *c,
   *b  = (dxp * dyg - dyp * dxg) / den;
   *tx = gx1 - (*a * px1 - *b * py1);
   *ty = gy1 - (*b * px1 + *a * py1);
+  if (is_fp88)
+    {
+      gdouble scale_sq = (*a) * (*a) + (*b) * (*b);
+      return scale_sq >= 0.81 && scale_sq <= 1.21;
+    }
   return fabs (*a) <= 4.0 && fabs (*b) <= 4.0;
 }
 
 static int
-mafp_count_inliers (const MafpCorr *corrs, int n,
+mafp_count_inliers (const MafpCorr *corrs, int n, gboolean is_fp88,
                     gdouble a, gdouble b, gdouble tx, gdouble ty,
                     MafpCorr *inlier_out, gdouble *avg_dist)
 {
   int count = 0;
   gdouble total = 0;
+  guint16 rot16 = 0;
+
+  if (is_fp88)
+    {
+      gdouble rot = atan2 (b, a);
+      if (rot < 0)
+        rot += 2.0 * G_PI;
+      rot16 = (guint16) (rot / (2.0 * G_PI) * 65536.0);
+    }
 
   for (int i = 0; i < n && count < MAFP_MAX_INLIERS; i++)
     {
@@ -1463,6 +2001,16 @@ mafp_count_inliers (const MafpCorr *corrs, int n,
       gdouble dsq = ex * ex + ey * ey;
       if (dsq <= MAFP_INLIER_DIST_SQ)
         {
+          if (is_fp88)
+            {
+              /* Every inlier's ridge orientation must match the transform rotation */
+              guint16 expected_ori = (guint16) (corrs[i].p_ori + rot16);
+              gint16 odiff = (gint16) (corrs[i].g_ori - expected_ori);
+              if (odiff < 0)
+                odiff = -odiff;
+              if (odiff > 2730)  /* ~15 degrees */
+                continue;
+            }
           if (inlier_out)
             inlier_out[count] = corrs[i];
           total += dsq;
@@ -1486,9 +2034,12 @@ mafp_compute_match_score (int n_inliers)
 }
 
 static int
-mafp_match_templates (const guint8 *probe, const guint8 *gallery)
+mafp_match_templates (const guint8 *probe, const guint8 *gallery, gboolean is_fp88)
 {
-  MafpCorr corrs[60];   /* 2 banks × max 15 matches */
+  const int max_matches = is_fp88 ? FP88_MAX_MATCHES : MAFP_MAX_MATCHES;
+  const int ham_thresh  = is_fp88 ? FP88_HAMMING_THRESH : MAFP_HAMMING_THRESH;
+  const int ham_ratio   = is_fp88 ? FP88_HAMMING_RATIO : MAFP_HAMMING_RATIO;
+  MafpCorr corrs[MAFP_NUM_BANKS * MAX (MAFP_MAX_MATCHES, FP88_MAX_MATCHES)];
   int n_corrs = 0;
 
   for (int bank = 0; bank < MAFP_NUM_BANKS; bank++)
@@ -1505,7 +2056,7 @@ mafp_match_templates (const guint8 *probe, const guint8 *gallery)
 
       const guint8 *pk = pb + 4, *gk = gb + 4;
 
-      for (int pi = 0; pi < np && bank_matches < MAFP_MAX_MATCHES; pi++)
+      for (int pi = 0; pi < np && bank_matches < max_matches; pi++)
         {
           const guint8 *pd = pk + pi * MAFP_KP_SIZE;
           int best = 999, second = 999, best_gi = -1;
@@ -1526,8 +2077,8 @@ mafp_match_templates (const guint8 *probe, const guint8 *gallery)
             }
 
           /* Ratio test */
-          if (best_gi >= 0 && best < MAFP_HAMMING_THRESH &&
-              (second >= 999 || best * 256 < second * MAFP_HAMMING_RATIO))
+          if (best_gi >= 0 && best < ham_thresh &&
+              (second >= 999 || best * 256 < second * ham_ratio))
             {
               fp_dbg ("  corr: p(%d,%d)->g(%d,%d) ham=%d/%d",
                       pd[16], pd[17],
@@ -1540,27 +2091,29 @@ mafp_match_templates (const guint8 *probe, const guint8 *gallery)
               corrs[n_corrs].gr = gk[best_gi * MAFP_KP_SIZE + 16];
               corrs[n_corrs].gc = gk[best_gi * MAFP_KP_SIZE + 17];
               memcpy (&corrs[n_corrs].g_ori, gk + best_gi * MAFP_KP_SIZE + 18, 2);
+              corrs[n_corrs].ham = best;
               n_corrs++;
               bank_matches++;
             }
         }
     }
 
-  /* Deduplicate: keep only the best match per gallery keypoint */
+  /* Deduplicate: keep only the lowest-Hamming match per gallery keypoint */
   {
     int deduped = 0;
     for (int i = 0; i < n_corrs; i++)
       {
-        /* Check if this gallery position was already matched by a better pair */
-        gboolean dup = FALSE;
+        int dup_idx = -1;
         for (int j = 0; j < deduped; j++)
           if (corrs[j].gr == corrs[i].gr && corrs[j].gc == corrs[i].gc)
             {
-              dup = TRUE;
+              dup_idx = j;
               break;
             }
-        if (!dup)
+        if (dup_idx < 0)
           corrs[deduped++] = corrs[i];
+        else if (is_fp88 && corrs[i].ham < corrs[dup_idx].ham)
+          corrs[dup_idx] = corrs[i];
       }
     fp_dbg ("match: %d correspondences (%d after dedup)", n_corrs, deduped);
     n_corrs = deduped;
@@ -1587,13 +2140,13 @@ mafp_match_templates (const guint8 *probe, const guint8 *gallery)
 
         MafpCorr pair[2] = { corrs[i], corrs[j] };
         gdouble a, b, tx, ty;
-        if (!mafp_solve_similarity (pair, &a, &b, &tx, &ty))
+        if (!mafp_solve_similarity (pair, is_fp88, &a, &b, &tx, &ty))
           continue;
 
         /* Count inliers */
         gdouble avg_d = 0;
         MafpCorr inliers_buf[MAFP_MAX_INLIERS];
-        int inl = mafp_count_inliers (corrs, n_corrs, a, b, tx, ty,
+        int inl = mafp_count_inliers (corrs, n_corrs, is_fp88, a, b, tx, ty,
                                       inliers_buf, &avg_d);
 
         if (inl >= MAFP_MAX_INLIERS)
@@ -1610,10 +2163,10 @@ mafp_match_templates (const guint8 *probe, const guint8 *gallery)
               {
                 MafpCorr rpair[2] = { inliers_buf[0], inliers_buf[1] };
                 gdouble ra, rb, rtx, rty;
-                if (mafp_solve_similarity (rpair, &ra, &rb, &rtx, &rty))
+                if (mafp_solve_similarity (rpair, is_fp88, &ra, &rb, &rtx, &rty))
                   {
                     gdouble ravg = 0;
-                    int rinl = mafp_count_inliers (corrs, n_corrs,
+                    int rinl = mafp_count_inliers (corrs, n_corrs, is_fp88,
                                                    ra, rb, rtx, rty,
                                                    NULL, &ravg);
                     if (rinl > inl || (rinl == inl && ravg < avg_d))
@@ -1652,6 +2205,10 @@ mafp_release_session (FpiDeviceMafp8800 *self)
   g_clear_pointer (&self->spi_buf, g_free);
   g_clear_pointer (&self->tpl_buf, g_free);
 
+  self->fp88_calibrated = FALSE;
+  self->detect_flag = FALSE;
+  self->gray_value = 0;
+
   if (self->spi_fd >= 0)
     {
       close (self->spi_fd);
@@ -1671,7 +2228,9 @@ mafp_open_done_cb (FpiSsm *ssm, FpDevice *dev, GError *error)
       return;
     }
 
-  fp_info ("chip ID=0x%02x", self->reg_response[0]);
+  fp_info ("chip ID=0x%02x (%s)", self->reg_response[0],
+           self->is_fp88 ? "FP88" : "FP36");
+  fpi_device_set_nr_enroll_stages (dev, mafp_enroll_stages (self));
   fpi_device_open_complete (dev, NULL);
 }
 
@@ -1722,11 +2281,12 @@ mafp_open (FpDevice *dev)
    * operations and freeing/reallocating between open->enroll->verify would
    * just churn. Freed by mafp_release_session on error or close.
    */
+  self->fp88_calibrated = FALSE;
   self->bg_frame   = g_malloc0 (MAFP_FRAME_BYTES);
   self->cur_frame  = g_malloc0 (MAFP_FRAME_BYTES);
   self->stab_frame = g_malloc0 (MAFP_FRAME_BYTES);
   self->detect_ref = g_malloc0 (MAFP_FRAME_BYTES);
-  self->enhanced   = g_new0 (guint16, MAFP_ENHANCED_PIXELS);
+  self->enhanced   = g_new0 (guint16, MAX (MAFP_ENHANCED_PIXELS, FP88_PIXELS));
   self->spi_buf    = g_malloc0 (MAFP_RAW_READ_SZ);
 
   fpi_ssm_start (fpi_ssm_new (dev, mafp_reset_ssm_handler, MAFP_RESET_NSTATES),
@@ -1755,8 +2315,16 @@ mafp_process_thread_func (GTask *task, gpointer source_object,
   FpiDeviceMafp8800 *self = FPI_DEVICE_MAFP8800 (source_object);
   guint8 *tpl_dest = task_data;
 
-  mafp_fp36_enhance (self);
-  mafp_extract_features (self->enhanced, tpl_dest);
+  if (self->is_fp88)
+    {
+      mafp_fp88_enhance (self);
+      mafp_extract_features (self->enhanced, FP88_ROWS, FP88_COLS, tpl_dest);
+    }
+  else
+    {
+      mafp_fp36_enhance (self);
+      mafp_extract_features (self->enhanced, MAFP_ROWS, MAFP_ENHANCED_COLS, tpl_dest);
+    }
   g_task_return_boolean (task, TRUE);
 }
 
@@ -1824,15 +2392,25 @@ mafp_enroll_ssm_handler (FpiSsm *ssm, FpDevice *dev)
       return;
 
     case MAFP_ENROLL_DM_RESET:
+      if (self->is_fp88)
+        {
+          fpi_ssm_next_state (ssm);
+          return;
+        }
       mafp_start_reset (self, ssm);
       return;
 
     case MAFP_ENROLL_DM_REGS:
+      if (self->is_fp88)
+        {
+          fpi_ssm_next_state (ssm);
+          return;
+        }
       mafp_start_detect_mode (self, ssm);
       return;
 
     case MAFP_ENROLL_STAGE_INIT:
-      fp_dbg ("enroll: stage %d/%d", self->enroll_stage + 1, MAFP_ENROLL_STAGES);
+      fp_dbg ("enroll: stage %d/%d", self->enroll_stage + 1, mafp_enroll_stages (self));
       self->detect_flag = FALSE;
       self->gray_value = 0;
       fpi_ssm_next_state (ssm);
@@ -1845,7 +2423,8 @@ mafp_enroll_ssm_handler (FpiSsm *ssm, FpDevice *dev)
     case MAFP_ENROLL_WAIT_CHECK:
       if (!mafp_evaluate_detect (self))
         {
-          fpi_ssm_jump_to_state_delayed (ssm, MAFP_ENROLL_WAIT_CAPTURE, 50);
+          fpi_ssm_jump_to_state_delayed (ssm, MAFP_ENROLL_WAIT_CAPTURE,
+                                         self->is_fp88 ? 30 : 50);
           return;
         }
       memcpy (self->stab_frame, self->cur_frame, MAFP_FRAME_BYTES);
@@ -1854,7 +2433,7 @@ mafp_enroll_ssm_handler (FpiSsm *ssm, FpDevice *dev)
       return;
 
     case MAFP_ENROLL_STABLE_DELAY:
-      fpi_ssm_next_state_delayed (ssm, 50);
+      fpi_ssm_next_state_delayed (ssm, self->is_fp88 ? 30 : 50);
       return;
 
     case MAFP_ENROLL_STABLE_CAPTURE:
@@ -1876,6 +2455,13 @@ mafp_enroll_ssm_handler (FpiSsm *ssm, FpDevice *dev)
               return;
             }
         }
+      else if (self->is_fp88 && self->gray_value >= 35)
+        {
+          /* Quick tap lifted before settling: use peak contact frame */
+          memcpy (self->cur_frame, self->detect_ref, FP88_FRAME_BYTES);
+          fpi_ssm_next_state (ssm);
+          return;
+        }
       /* Finger lifted or never settled: retry this stage. */
       fp_dbg ("enroll: not stable, retrying stage %d", self->enroll_stage + 1);
       fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
@@ -1891,7 +2477,7 @@ mafp_enroll_ssm_handler (FpiSsm *ssm, FpDevice *dev)
       return;
 
     case MAFP_ENROLL_REMOVE_DELAY:
-      fpi_ssm_next_state_delayed (ssm, 100);
+      fpi_ssm_next_state_delayed (ssm, self->is_fp88 ? 50 : 100);
       return;
 
     case MAFP_ENROLL_REMOVE_CAPTURE:
@@ -1906,7 +2492,7 @@ mafp_enroll_ssm_handler (FpiSsm *ssm, FpDevice *dev)
           fpi_ssm_jump_to_state (ssm, MAFP_ENROLL_REMOVE_DELAY);
           return;
         }
-      if (++self->enroll_stage < MAFP_ENROLL_STAGES)
+      if (++self->enroll_stage < mafp_enroll_stages (self))
         fpi_ssm_jump_to_state (ssm, MAFP_ENROLL_STAGE_INIT);
       else
         fpi_ssm_mark_completed (ssm);
@@ -1932,7 +2518,7 @@ mafp_enroll_done_cb (FpiSsm *ssm, FpDevice *dev, GError *error)
 
   fpi_device_get_enroll_data (dev, &print);
   data = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
-                                    self->tpl_buf, MAFP_TPL_BUF_SZ, 1);
+                                    self->tpl_buf, mafp_tpl_buf_sz (self), 1);
   fpi_print_set_type (print, FPI_PRINT_RAW);
   fpi_print_set_device_stored (print, FALSE);
   g_object_set (print, "fpi-data", data, NULL);
@@ -1947,7 +2533,7 @@ mafp_enroll (FpDevice *dev)
 {
   FpiDeviceMafp8800 *self = FPI_DEVICE_MAFP8800 (dev);
 
-  self->tpl_buf = g_malloc0 (MAFP_TPL_BUF_SZ);
+  self->tpl_buf = g_malloc0 (mafp_tpl_buf_sz (self));
   self->tpl_count = 0;
   self->enroll_stage = 0;
   fpi_ssm_start (fpi_ssm_new (dev, mafp_enroll_ssm_handler, MAFP_ENROLL_NSTATES),
@@ -2007,10 +2593,11 @@ mafp_verify_match_cb (GObject *source, GAsyncResult *res, gpointer user_data)
               memcpy (&count, tpl, sizeof (gint32));
               /* count comes from storage; clamp to what the blob holds */
               count = MIN (count, (gint32) ((tpl_sz - MAFP_TPL_HDR_SZ) / MAFP_TPL_SAMPLE_SZ));
-              for (int i = 0; i < count && i < MAFP_ENROLL_STAGES; i++)
+              int max_stages = mafp_enroll_stages (self);
+              for (int i = 0; i < count && i < max_stages; i++)
                 {
                   const guint8 *sample = tpl + MAFP_TPL_HDR_SZ + i * MAFP_TPL_SAMPLE_SZ;
-                  int score = mafp_match_templates (self->probe_tpl, sample);
+                  int score = mafp_match_templates (self->probe_tpl, sample, self->is_fp88);
                   fp_dbg ("verify: template %d score=%d (thresh=%d)",
                           i, score, MAFP_MATCH_THRESH);
                   if (score >= MAFP_MATCH_THRESH)
@@ -2020,6 +2607,19 @@ mafp_verify_match_cb (GObject *source, GAsyncResult *res, gpointer user_data)
                     }
                 }
             }
+        }
+
+      if (!matched && self->is_fp88 && self->verify_retries < 2 &&
+          mafp_evaluate_detect (self))
+        {
+          self->verify_retries++;
+          fp_dbg ("verify: no match on try %d, capturing fresh frame...",
+                  self->verify_retries);
+          memcpy (self->stab_frame, self->cur_frame, MAFP_FRAME_BYTES);
+          self->stable_tries = 0;
+          self->gray_value = 0;
+          fpi_ssm_jump_to_state_delayed (ssm, MAFP_VERIFY_STABLE_CAPTURE, 60);
+          return;
         }
 
       fpi_device_verify_report (dev,
@@ -2050,15 +2650,29 @@ mafp_verify_match_cb (GObject *source, GAsyncResult *res, gpointer user_data)
           memcpy (&count, tpl, sizeof (gint32));
           /* count comes from storage; clamp to what the blob holds */
           count = MIN (count, (gint32) ((tpl_sz - MAFP_TPL_HDR_SZ) / MAFP_TPL_SAMPLE_SZ));
-          for (int i = 0; i < count && i < MAFP_ENROLL_STAGES; i++)
+          int max_stages = mafp_enroll_stages (self);
+          for (int i = 0; i < count && i < max_stages; i++)
             {
               const guint8 *sample = tpl + MAFP_TPL_HDR_SZ + i * MAFP_TPL_SAMPLE_SZ;
-              if (mafp_match_templates (self->probe_tpl, sample) >= MAFP_MATCH_THRESH)
+              if (mafp_match_templates (self->probe_tpl, sample, self->is_fp88) >= MAFP_MATCH_THRESH)
                 {
                   matched_print = p;
                   break;
                 }
             }
+        }
+
+      if (!matched_print && self->is_fp88 && self->verify_retries < 2 &&
+          mafp_evaluate_detect (self))
+        {
+          self->verify_retries++;
+          fp_dbg ("identify: no match on try %d, capturing fresh frame...",
+                  self->verify_retries);
+          memcpy (self->stab_frame, self->cur_frame, MAFP_FRAME_BYTES);
+          self->stable_tries = 0;
+          self->gray_value = 0;
+          fpi_ssm_jump_to_state_delayed (ssm, MAFP_VERIFY_STABLE_CAPTURE, 60);
+          return;
         }
 
       fpi_device_identify_report (dev, matched_print, NULL, NULL);
@@ -2080,16 +2694,27 @@ mafp_verify_ssm_handler (FpiSsm *ssm, FpDevice *dev)
       return;
 
     case MAFP_VERIFY_DM_RESET:
+      if (self->is_fp88)
+        {
+          fpi_ssm_next_state (ssm);
+          return;
+        }
       mafp_start_reset (self, ssm);
       return;
 
     case MAFP_VERIFY_DM_REGS:
+      if (self->is_fp88)
+        {
+          fpi_ssm_next_state (ssm);
+          return;
+        }
       mafp_start_detect_mode (self, ssm);
       return;
 
     case MAFP_VERIFY_DETECT_INIT:
       self->detect_flag = FALSE;
       self->gray_value = 0;
+      self->verify_retries = 0;
       fpi_ssm_next_state (ssm);
       return;
 
@@ -2100,7 +2725,8 @@ mafp_verify_ssm_handler (FpiSsm *ssm, FpDevice *dev)
     case MAFP_VERIFY_WAIT_CHECK:
       if (!mafp_evaluate_detect (self))
         {
-          fpi_ssm_jump_to_state_delayed (ssm, MAFP_VERIFY_WAIT_CAPTURE, 50);
+          fpi_ssm_jump_to_state_delayed (ssm, MAFP_VERIFY_WAIT_CAPTURE,
+                                         self->is_fp88 ? 30 : 50);
           return;
         }
       memcpy (self->stab_frame, self->cur_frame, MAFP_FRAME_BYTES);
@@ -2109,7 +2735,7 @@ mafp_verify_ssm_handler (FpiSsm *ssm, FpDevice *dev)
       return;
 
     case MAFP_VERIFY_STABLE_DELAY:
-      fpi_ssm_next_state_delayed (ssm, 50);
+      fpi_ssm_next_state_delayed (ssm, self->is_fp88 ? 30 : 50);
       return;
 
     case MAFP_VERIFY_STABLE_CAPTURE:
@@ -2117,6 +2743,31 @@ mafp_verify_ssm_handler (FpiSsm *ssm, FpDevice *dev)
       return;
 
     case MAFP_VERIFY_STABLE_CHECK:
+      if (self->is_fp88)
+        {
+          if (mafp_evaluate_detect (self))
+            {
+              if ((self->stable_tries >= 1 && mafp_fp36_finger_is_stable (self)) ||
+                  ++self->stable_tries >= 20)
+                {
+                  if (self->gray_value > 0)
+                    memcpy (self->cur_frame, self->detect_ref, FP88_FRAME_BYTES);
+                  fpi_ssm_next_state (ssm);
+                  return;
+                }
+              memcpy (self->stab_frame, self->cur_frame, MAFP_FRAME_BYTES);
+              fpi_ssm_jump_to_state (ssm, MAFP_VERIFY_STABLE_DELAY);
+              return;
+            }
+          if (self->gray_value >= 35)
+            {
+              memcpy (self->cur_frame, self->detect_ref, FP88_FRAME_BYTES);
+              fpi_ssm_next_state (ssm);
+              return;
+            }
+          fpi_ssm_jump_to_state (ssm, MAFP_VERIFY_DETECT_INIT);
+          return;
+        }
       if (mafp_fp36_finger_is_stable (self) || ++self->stable_tries >= 20)
         {
           fpi_ssm_next_state (ssm);
